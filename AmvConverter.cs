@@ -82,11 +82,11 @@ namespace AmvConverter
 
         private static int RunCli(string[] args)
         {
-            // --convert <input> <outdir> <split 0|1> <seconds> <presetIndex> [keep 0|1] [reportFile] [audio.m4a|-]
+            // --convert <input> <outdir> <split 0|1> <seconds> <presetIndex> [keep 0|1] [reportFile] [audio.m4a|audio.mp4|-]
             string report = (args.Length > 7) ? args[7] : null;
             try
             {
-                if (args.Length < 6) throw new Exception("usage: --convert <input> <outdir> <split 0|1> <seconds> <presetIndex> [keep 0|1] [reportFile] [audio.m4a|-]");
+                if (args.Length < 6) throw new Exception("usage: --convert <input> <outdir> <split 0|1> <seconds> <presetIndex> [keep 0|1] [reportFile] [audio.m4a|audio.mp4|-]");
                 ConvertJob job = new ConvertJob();
                 job.InputPath = args[1];
                 job.OutputDir = args[2];
@@ -293,6 +293,12 @@ namespace AmvConverter
             return int.Parse(m.Groups[1].Value) * 3600.0 + int.Parse(m.Groups[2].Value) * 60.0 + double.Parse(m.Groups[3].Value, CultureInfo.InvariantCulture);
         }
 
+        internal static bool IsSupportedAudioPath(string path)
+        {
+            string ext = Path.GetExtension(path).ToLowerInvariant();
+            return ext == ".m4a" || ext == ".mp4";
+        }
+
         /// <summary>判断文件里是否有一条音频流（给界面提前提示用；真正的校验仍在 Probe 里）。</summary>
         internal static bool HasAudioStream(string ffmpeg, string path)
         {
@@ -315,8 +321,7 @@ namespace AmvConverter
             if (!string.IsNullOrEmpty(AudioPath))
             {
                 if (!File.Exists(AudioPath)) throw new Exception("找不到音频文件：" + AudioPath);
-                string ext = Path.GetExtension(AudioPath).ToLowerInvariant();
-                if (ext != ".m4a") throw new Exception("外部音频只支持 .m4a 文件，当前文件：" + Path.GetFileName(AudioPath));
+                if (!IsSupportedAudioPath(AudioPath)) throw new Exception("外部音频只支持 .m4a / .mp4 文件，当前文件：" + Path.GetFileName(AudioPath));
                 string aall = RunProbe(ffmpeg, AudioPath);
                 if (!Regex.IsMatch(aall, @"Stream #0:\d+[^\r\n]*Audio:")) throw new Exception("指定的音频文件里没有音频流：" + AudioPath);
                 double ad = ParseDuration(aall);
@@ -334,7 +339,7 @@ namespace AmvConverter
             }
             else
             {
-                throw new Exception("源视频没有音频轨。请在「音频文件」处选择一个 .m4a 音频文件后再开始转换。");
+                throw new Exception("源视频没有音频轨。请在「音频文件」处选择一个 .m4a / .mp4 音频文件后再开始转换。");
             }
         }
 
@@ -561,7 +566,7 @@ namespace AmvConverter
 
             // ---------- 1. 输入 ----------
             GroupBox g1 = new GroupBox();
-            g1.Text = "1. 源视频（.mp4 / .avi / .mkv，可拖进窗口）｜没有音频轨时，在下方添加 .m4a 音频文件";
+            g1.Text = "1. 源视频（.mp4 / .avi / .mkv，可拖进窗口）｜没有音频轨时，在下方添加 .m4a / .mp4 音频文件";
             g1.Location = new Point(16, 68);
             g1.Size = new Size(748, 108);
             Controls.Add(g1);
@@ -591,7 +596,7 @@ namespace AmvConverter
             txtAudio.DragDrop += delegate(object s, DragEventArgs e) { string[] fs = e.Data.GetData(DataFormats.FileDrop) as string[]; if (fs != null && fs.Length > 0) SetAudio(fs[0]); };
             g1.Controls.Add(txtAudio);
             btnAudio = new Button();
-            btnAudio.Text = "选 m4a…";
+            btnAudio.Text = "选音频…";
             btnAudio.Location = new Point(640, 59);
             btnAudio.Size = new Size(92, 28);
             btnAudio.Click += delegate { BrowseAudio(); };
@@ -813,9 +818,9 @@ namespace AmvConverter
                         else
                         {
                             txtAudio.BackColor = Color.FromArgb(255, 244, 190);
-                            SetStatus("⚠ 该视频没有音频轨，请点「选 m4a…」添加 .m4a 音频文件（或拖进来）");
+                            SetStatus("⚠ 该视频没有音频轨，请点「选音频…」添加 .m4a / .mp4 音频文件（或拖进来）");
                             DialogResult r = MessageBox.Show(this,
-                                "这个视频没有音频轨。\r\n\r\n请选择一个 .m4a 音频文件作为它的声音轨。\r\n\r\n现在就去选择吗？",
+                                "这个视频没有音频轨。\r\n\r\n请选择一个 .m4a 或 .mp4 音频文件作为它的声音轨。\r\n\r\n现在就去选择吗？",
                                 "源视频没有音频轨", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
                             if (r == DialogResult.Yes) BrowseAudio();
                         }
@@ -831,8 +836,8 @@ namespace AmvConverter
         {
             using (OpenFileDialog dlg = new OpenFileDialog())
             {
-                dlg.Title = "选择要添加的音频文件（.m4a）";
-                dlg.Filter = "M4A 音频文件 (*.m4a)|*.m4a|所有文件 (*.*)|*.*";
+                dlg.Title = "选择要添加的音频文件（.m4a / .mp4）";
+                dlg.Filter = "音频文件 (*.m4a;*.mp4)|*.m4a;*.mp4|M4A 音频文件 (*.m4a)|*.m4a|MP4 文件 (*.mp4)|*.mp4|所有文件 (*.*)|*.*";
                 try
                 {
                     string cur = txtAudio.Text.Trim().Trim('"');
@@ -854,9 +859,9 @@ namespace AmvConverter
                 MessageBox.Show(this, "找不到音频文件：\r\n" + path, "AMV 转码器", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
-            if (Path.GetExtension(path).ToLowerInvariant() != ".m4a")
+            if (!ConvertJob.IsSupportedAudioPath(path))
             {
-                MessageBox.Show(this, "外部音频只支持 .m4a 文件。\r\n当前文件扩展名：" + Path.GetExtension(path), "AMV 转码器", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                MessageBox.Show(this, "外部音频只支持 .m4a / .mp4 文件。\r\n当前文件扩展名：" + Path.GetExtension(path), "AMV 转码器", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
             try
@@ -974,7 +979,7 @@ namespace AmvConverter
             string audio = txtAudio.Text.Trim().Trim('"');
             if (audio.Length == 0 && probedPath == input && !probedHasAudio)
             {
-                DialogResult ar = MessageBox.Show(this, "这个视频没有音频轨，需要先添加一个 .m4a 音频文件才能转成 AMV。\r\n\r\n现在选择音频文件吗？", "缺少音频轨", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
+                DialogResult ar = MessageBox.Show(this, "这个视频没有音频轨，需要先添加一个 .m4a 或 .mp4 音频文件才能转成 AMV。\r\n\r\n现在选择音频文件吗？", "缺少音频轨", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
                 if (ar == DialogResult.Yes) BrowseAudio();
                 audio = txtAudio.Text.Trim().Trim('"');
                 if (audio.Length == 0) return;
@@ -982,7 +987,7 @@ namespace AmvConverter
             if (audio.Length > 0)
             {
                 if (!File.Exists(audio)) { MessageBox.Show(this, "找不到音频文件：\r\n" + audio, "AMV 转码器", MessageBoxButtons.OK, MessageBoxIcon.Warning); return; }
-                if (Path.GetExtension(audio).ToLowerInvariant() != ".m4a") { MessageBox.Show(this, "外部音频只支持 .m4a 文件。", "AMV 转码器", MessageBoxButtons.OK, MessageBoxIcon.Warning); return; }
+                if (!ConvertJob.IsSupportedAudioPath(audio)) { MessageBox.Show(this, "外部音频只支持 .m4a / .mp4 文件。", "AMV 转码器", MessageBoxButtons.OK, MessageBoxIcon.Warning); return; }
             }
             string outDir = txtOutput.Text.Trim().Trim('"');
             if (outDir.Length == 0)
@@ -1078,8 +1083,8 @@ namespace AmvConverter
                 AppendLog("✖ 失败：" + err);
                 if (err != null && err.IndexOf("源视频没有音频轨") >= 0)
                 {
-                    AppendLog("提示：请点「选 m4a…」添加音频文件后重新开始转换。");
-                    DialogResult r = MessageBox.Show(this, "这个视频没有音频轨。\r\n\r\n要现在选择一个 .m4a 音频文件，然后重新开始转换吗？", "缺少音频轨", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
+                    AppendLog("提示：请点「选音频…」添加音频文件后重新开始转换。");
+                    DialogResult r = MessageBox.Show(this, "这个视频没有音频轨。\r\n\r\n要现在选择一个 .m4a 或 .mp4 音频文件，然后重新开始转换吗？", "缺少音频轨", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
                     if (r == DialogResult.Yes)
                     {
                         BrowseAudio();
