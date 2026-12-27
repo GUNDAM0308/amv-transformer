@@ -82,11 +82,11 @@ namespace AmvConverter
 
         private static int RunCli(string[] args)
         {
-            // --convert <input> <outdir> <split 0|1> <seconds> <presetIndex> [keep 0|1] [reportFile]
+            // --convert <input> <outdir> <split 0|1> <seconds> <presetIndex> [keep 0|1] [reportFile] [audio.m4a|-]
             string report = (args.Length > 7) ? args[7] : null;
             try
             {
-                if (args.Length < 6) throw new Exception("usage: --convert <input> <outdir> <split 0|1> <seconds> <presetIndex> [keep 0|1] [reportFile]");
+                if (args.Length < 6) throw new Exception("usage: --convert <input> <outdir> <split 0|1> <seconds> <presetIndex> [keep 0|1] [reportFile] [audio.m4a|-]");
                 ConvertJob job = new ConvertJob();
                 job.InputPath = args[1];
                 job.OutputDir = args[2];
@@ -94,6 +94,7 @@ namespace AmvConverter
                 job.SegmentSeconds = int.Parse(args[4], CultureInfo.InvariantCulture);
                 job.Preset = Preset.All[int.Parse(args[5], CultureInfo.InvariantCulture)];
                 job.KeepIntermediate = args.Length > 6 && args[6] == "1";
+                if (args.Length > 8 && args[8] != "-" && args[8].Length > 0) job.AudioPath = args[8];
                 StringBuilder sb = new StringBuilder();
                 job.OnLog += delegate(string line) { lock (sb) { sb.AppendLine(line); } };
                 try { job.Run(); }
@@ -204,6 +205,7 @@ namespace AmvConverter
         public int SegmentSeconds;
         public Preset Preset;
         public bool KeepIntermediate;
+        public string AudioPath;
 
         public event Action<string> OnLog;
         public event Action<int> OnProgress;
@@ -216,6 +218,7 @@ namespace AmvConverter
         private Process current;
         private readonly object procLock = new object();
         private double totalSeconds;
+        private double audioSeconds;
 
         public double TotalSeconds { get { return totalSeconds; } }
 
@@ -266,29 +269,73 @@ namespace AmvConverter
             catch { return "?"; }
         }
 
-        private void Probe(string ffmpeg)
+        /// <summary>只读地运行 ffmpeg -i，用来读取流信息（不完整解码，也不写任何文件）。</summary>
+        private static string RunProbe(string ffmpeg, string path)
         {
-            ProcessStartInfo psi = new ProcessStartInfo(ffmpeg, "-hide_banner -nostdin -i " + Q(InputPath));
+            ProcessStartInfo psi = new ProcessStartInfo(ffmpeg, "-hide_banner -nostdin -i " + Q(path));
             psi.UseShellExecute = false;
             psi.CreateNoWindow = true;
             psi.RedirectStandardError = true;
             psi.RedirectStandardOutput = true;
-            string err, so;
             using (Process p = Process.Start(psi))
             {
-                err = p.StandardError.ReadToEnd();
-                so = p.StandardOutput.ReadToEnd();
+                string err = p.StandardError.ReadToEnd();
+                string so = p.StandardOutput.ReadToEnd();
                 p.WaitForExit();
+                return err + "\n" + so;
             }
-            string all = err + "\n" + so;
+        }
+
+        private static double ParseDuration(string all)
+        {
             Match m = Regex.Match(all, @"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)");
-            if (!m.Success) throw new Exception("无法读取视频信息：文件可能损坏，或不是有效的视频文件。");
-            totalSeconds = int.Parse(m.Groups[1].Value) * 3600.0 + int.Parse(m.Groups[2].Value) * 60.0 + double.Parse(m.Groups[3].Value, CultureInfo.InvariantCulture);
+            if (!m.Success) return -1;
+            return int.Parse(m.Groups[1].Value) * 3600.0 + int.Parse(m.Groups[2].Value) * 60.0 + double.Parse(m.Groups[3].Value, CultureInfo.InvariantCulture);
+        }
+
+        /// <summary>判断文件里是否有一条音频流（给界面提前提示用；真正的校验仍在 Probe 里）。</summary>
+        internal static bool HasAudioStream(string ffmpeg, string path)
+        {
+            string all = RunProbe(ffmpeg, path);
+            return Regex.IsMatch(all, @"Stream #0:\d+[^\r\n]*Audio:");
+        }
+
+        private void Probe(string ffmpeg)
+        {
+            string all = RunProbe(ffmpeg, InputPath);
+            double d = ParseDuration(all);
+            if (d < 0) throw new Exception("无法读取视频信息：文件可能损坏，或不是有效的视频文件。");
+            totalSeconds = d;
             if (totalSeconds <= 0) throw new Exception("无法获取有效时长。");
             if (!Regex.IsMatch(all, @"Stream #0:\d+[^\r\n]*Video:")) throw new Exception("输入文件中没有视频流。");
-            if (!Regex.IsMatch(all, @"Stream #0:\d+[^\r\n]*Audio:")) throw new Exception("输入文件中没有音频流（本工具的 AMV 输出需要一条音频轨）。");
+            bool embedded = Regex.IsMatch(all, @"Stream #0:\d+[^\r\n]*Audio:");
             Log("源文件：" + Path.GetFileName(InputPath));
             Log("时长：" + FormatTime(totalSeconds) + "（" + totalSeconds.ToString("0.0", CultureInfo.InvariantCulture) + " 秒）");
+
+            if (!string.IsNullOrEmpty(AudioPath))
+            {
+                if (!File.Exists(AudioPath)) throw new Exception("找不到音频文件：" + AudioPath);
+                string ext = Path.GetExtension(AudioPath).ToLowerInvariant();
+                if (ext != ".m4a") throw new Exception("外部音频只支持 .m4a 文件，当前文件：" + Path.GetFileName(AudioPath));
+                string aall = RunProbe(ffmpeg, AudioPath);
+                if (!Regex.IsMatch(aall, @"Stream #0:\d+[^\r\n]*Audio:")) throw new Exception("指定的音频文件里没有音频流：" + AudioPath);
+                double ad = ParseDuration(aall);
+                audioSeconds = ad > 0 ? ad : 0;
+                Log("音频来源：外部音频 " + Path.GetFileName(AudioPath) + (audioSeconds > 0 ? "（" + audioSeconds.ToString("0.0", CultureInfo.InvariantCulture) + " 秒）" : ""));
+                if (audioSeconds > 0 && audioSeconds < totalSeconds - 0.5)
+                    Log(string.Format(CultureInfo.InvariantCulture, "提示：外部音频比视频短 {0:0.0} 秒，缺少的部分会用静音补齐。", totalSeconds - audioSeconds));
+                else if (audioSeconds > totalSeconds + 0.5)
+                    Log(string.Format(CultureInfo.InvariantCulture, "提示：外部音频比视频长 {0:0.0} 秒，超出视频时长的部分会被裁掉。", audioSeconds - totalSeconds));
+                if (embedded) Log("（源视频自带的音轨将被外部音频替代。）");
+            }
+            else if (embedded)
+            {
+                Log("音频来源：源视频自带的音频轨。");
+            }
+            else
+            {
+                throw new Exception("源视频没有音频轨。请在「音频文件」处选择一个 .m4a 音频文件后再开始转换。");
+            }
         }
 
         private string VideoFilter()
@@ -367,9 +414,19 @@ namespace AmvConverter
             Log("──────── 输出设置 ────────");
             Log(string.Format("不分段 → 单个文件：{0}", Path.GetFileName(outPath)));
             Log(string.Format("视频：AMV 编码 · {0}×{1} · {2} fps · 画质 q={3}；音频：IMA ADPCM {4} Hz 单声道；容器 .amv", Preset.Width, Preset.Height, Fps, Preset.Q, SampleRate));
+            string extraIn = "";
+            string map = "-map 0:v:0 -map 0:a:0";
+            string af = "";
+            if (!string.IsNullOrEmpty(AudioPath))
+            {
+                extraIn = " -i " + Q(AudioPath);
+                map = "-map 0:v:0 -map 1:a:0";
+                // 以视频时长为准：音频短了用 apad 补足到视频时长，长了用 -t 截断（不用 -shortest，AMV 复用器下不可靠）
+                af = string.Format(CultureInfo.InvariantCulture, " -af apad=whole_dur={0} -t {0}", totalSeconds.ToString("R", CultureInfo.InvariantCulture));
+            }
             string args = string.Format(CultureInfo.InvariantCulture,
-                "-i {0} -map 0:v:0 -map 0:a:0 -vf {1} -c:v amv -q:v {2} -pix_fmt yuvj420p -c:a adpcm_ima_amv -block_size {3} -ar {4} -ac 1 -f amv {5}",
-                Q(InputPath), Q(VideoFilter()), Preset.Q, BlockSize, SampleRate, Q(outPath));
+                "-i {0}{1} {2} -vf {3}{4} -c:v amv -q:v {5} -pix_fmt yuvj420p -c:a adpcm_ima_amv -block_size {6} -ar {7} -ac 1 -f amv {8}",
+                Q(InputPath), extraIn, map, Q(VideoFilter()), af, Preset.Q, BlockSize, SampleRate, Q(outPath));
             try
             {
                 RunFfmpeg(ffmpeg, args, totalSeconds, 0.0, 1.0);
@@ -392,10 +449,20 @@ namespace AmvConverter
             string curOut = null;
             try
             {
+                string extraIn = "";
+                string map = "-map 0:v:0 -map 0:a:0";
+                string af = "";
+                if (!string.IsNullOrEmpty(AudioPath))
+                {
+                    extraIn = " -i " + Q(AudioPath);
+                    map = "-map 0:v:0 -map 1:a:0";
+                    af = string.Format(CultureInfo.InvariantCulture, " -af apad=whole_dur={0} -t {0}", totalSeconds.ToString("R", CultureInfo.InvariantCulture));
+                }
                 string args1 = string.Format(CultureInfo.InvariantCulture,
-                    "-i {0} -map 0:v:0 -map 0:a:0 -vf {1} -c:v mjpeg -q:v 3 -pix_fmt yuvj420p -c:a libmp3lame -b:a 32k -ar 22050 -ac 1 -f segment -segment_time {2} -reset_timestamps 1 -segment_format avi {3}",
-                    Q(InputPath), Q(VideoFilter()), SegmentSeconds, Q(Path.Combine(tmp, "part_%02d.avi")));
+                    "-i {0}{1} {2} -vf {3}{4} -c:v mjpeg -q:v 3 -pix_fmt yuvj420p -c:a libmp3lame -b:a 32k -ar 22050 -ac 1 -f segment -segment_time {5} -reset_timestamps 1 -segment_format avi {6}",
+                    Q(InputPath), extraIn, map, Q(VideoFilter()), af, SegmentSeconds, Q(Path.Combine(tmp, "part_%02d.avi")));
                 Log("──────── 第 1 步 / 共 2 步 ────────");
+                if (!string.IsNullOrEmpty(AudioPath)) Log("外部音频：" + Path.GetFileName(AudioPath) + "（短了补静音、长了按视频时长截断）");
                 Log(string.Format("FFmpeg 一条 segment 命令同时完成「转 MJPEG + 切 {0} 秒一段」→ AVI 中间文件（part_%02d.avi）…", SegmentSeconds));
                 Log("MJPEG 每帧都是 I 帧，切点精确到帧；音视频时长取较短者。");
                 RunFfmpeg(ffmpeg, args1, totalSeconds, 0.0, 0.35);
@@ -445,10 +512,12 @@ namespace AmvConverter
     internal sealed class MainForm : Form
     {
         private TextBox txtInput, txtOutput, txtLog;
+        private TextBox txtAudio;
         private ComboBox cboPreset;
         private CheckBox chkSplit, chkRemember, chkKeep;
         private NumericUpDown numSeg;
         private Button btnIn, btnOut, btnStart, btnCancel, btnOpenDir;
+        private Button btnAudio;
         private ProgressBar prg;
         private Label lblDefault, lblStatus, lblSpec;
         private AppSettings settings;
@@ -456,6 +525,10 @@ namespace AmvConverter
         private Thread worker;
         private volatile bool running;
         private string lastOutDir = "";
+        private int probeSeq = 0;
+        private bool probing = false;
+        private bool probedHasAudio = true;
+        private string probedPath = null;
 
         private static readonly Color Accent = Color.FromArgb(0, 102, 184);
 
@@ -465,7 +538,7 @@ namespace AmvConverter
             Text = "AMV 转码器 — 老式 MP4 播放器专用";
             Font = new Font("Microsoft YaHei UI", 9F);
             AutoScaleMode = AutoScaleMode.Font;
-            ClientSize = new Size(780, 716);
+            ClientSize = new Size(780, 726);
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
             StartPosition = FormStartPosition.CenterScreen;
@@ -488,9 +561,9 @@ namespace AmvConverter
 
             // ---------- 1. 输入 ----------
             GroupBox g1 = new GroupBox();
-            g1.Text = "1. 源视频（支持 .mp4 / .avi / .mkv，可把文件拖进窗口）";
+            g1.Text = "1. 源视频（.mp4 / .avi / .mkv，可拖进窗口）｜没有音频轨时，在下方添加 .m4a 音频文件";
             g1.Location = new Point(16, 68);
-            g1.Size = new Size(748, 78);
+            g1.Size = new Size(748, 108);
             Controls.Add(g1);
             txtInput = new TextBox();
             txtInput.Location = new Point(14, 30);
@@ -505,11 +578,29 @@ namespace AmvConverter
             btnIn.Size = new Size(92, 28);
             btnIn.Click += delegate { BrowseInput(); };
             g1.Controls.Add(btnIn);
+            Label lAudio = new Label();
+            lAudio.Text = "音频文件：";
+            lAudio.AutoSize = true;
+            lAudio.Location = new Point(14, 66);
+            g1.Controls.Add(lAudio);
+            txtAudio = new TextBox();
+            txtAudio.Location = new Point(84, 61);
+            txtAudio.Size = new Size(540, 26);
+            txtAudio.AllowDrop = true;
+            txtAudio.DragEnter += delegate(object s, DragEventArgs e) { if (e.Data.GetDataPresent(DataFormats.FileDrop)) e.Effect = DragDropEffects.Copy; };
+            txtAudio.DragDrop += delegate(object s, DragEventArgs e) { string[] fs = e.Data.GetData(DataFormats.FileDrop) as string[]; if (fs != null && fs.Length > 0) SetAudio(fs[0]); };
+            g1.Controls.Add(txtAudio);
+            btnAudio = new Button();
+            btnAudio.Text = "选 m4a…";
+            btnAudio.Location = new Point(640, 59);
+            btnAudio.Size = new Size(92, 28);
+            btnAudio.Click += delegate { BrowseAudio(); };
+            g1.Controls.Add(btnAudio);
 
             // ---------- 2. 输出文件夹 ----------
             GroupBox g2 = new GroupBox();
             g2.Text = "2. 目标文件夹（留空 = 用默认文件夹；默认也没设就用源文件旁的「AMV输出」）";
-            g2.Location = new Point(16, 152);
+            g2.Location = new Point(16, 182);
             g2.Size = new Size(748, 112);
             Controls.Add(g2);
             Label lOut = new Label();
@@ -541,7 +632,7 @@ namespace AmvConverter
             // ---------- 3. 清晰度 ----------
             GroupBox g3 = new GroupBox();
             g3.Text = "3. 清晰度 / 输出规格";
-            g3.Location = new Point(16, 270);
+            g3.Location = new Point(16, 300);
             g3.Size = new Size(748, 112);
             Controls.Add(g3);
             Label lPre = new Label();
@@ -570,7 +661,7 @@ namespace AmvConverter
             // ---------- 4. 分段 ----------
             GroupBox g4 = new GroupBox();
             g4.Text = "4. 分段设置";
-            g4.Location = new Point(16, 388);
+            g4.Location = new Point(16, 418);
             g4.Size = new Size(748, 116);
             Controls.Add(g4);
             chkSplit = new CheckBox();
@@ -611,7 +702,7 @@ namespace AmvConverter
 
             // ---------- 进度与日志 ----------
             prg = new ProgressBar();
-            prg.Location = new Point(16, 514);
+            prg.Location = new Point(16, 544);
             prg.Size = new Size(748, 20);
             prg.Minimum = 0;
             prg.Maximum = 100;
@@ -619,7 +710,7 @@ namespace AmvConverter
             lblStatus = new Label();
             lblStatus.Text = "就绪";
             lblStatus.AutoSize = true;
-            lblStatus.Location = new Point(16, 540);
+            lblStatus.Location = new Point(16, 570);
             Controls.Add(lblStatus);
             txtLog = new TextBox();
             txtLog.Multiline = true;
@@ -627,19 +718,19 @@ namespace AmvConverter
             txtLog.ScrollBars = ScrollBars.Vertical;
             txtLog.BackColor = Color.White;
             txtLog.Font = new Font("Consolas", 8.5F);
-            txtLog.Location = new Point(16, 564);
-            txtLog.Size = new Size(748, 100);
+            txtLog.Location = new Point(16, 590);
+            txtLog.Size = new Size(748, 84);
             Controls.Add(txtLog);
 
             btnOpenDir = new Button();
             btnOpenDir.Text = "打开输出文件夹";
-            btnOpenDir.Location = new Point(16, 674);
+            btnOpenDir.Location = new Point(16, 682);
             btnOpenDir.Size = new Size(130, 30);
             btnOpenDir.Click += delegate { OpenOutputDir(); };
             Controls.Add(btnOpenDir);
             btnStart = new Button();
             btnStart.Text = "开始转换";
-            btnStart.Location = new Point(548, 672);
+            btnStart.Location = new Point(548, 682);
             btnStart.Size = new Size(116, 34);
             btnStart.BackColor = Accent;
             btnStart.ForeColor = Color.White;
@@ -648,7 +739,7 @@ namespace AmvConverter
             Controls.Add(btnStart);
             btnCancel = new Button();
             btnCancel.Text = "取消";
-            btnCancel.Location = new Point(672, 672);
+            btnCancel.Location = new Point(672, 682);
             btnCancel.Size = new Size(92, 34);
             btnCancel.Enabled = false;
             btnCancel.Click += delegate { CancelConvert(); };
@@ -678,6 +769,116 @@ namespace AmvConverter
         {
             if (string.IsNullOrEmpty(path)) return;
             txtInput.Text = path;
+            string p = path.Trim().Trim('"');
+            string ext = Path.GetExtension(p).ToLowerInvariant();
+            if (!File.Exists(p) || (ext != ".mp4" && ext != ".avi" && ext != ".mkv")) return;
+
+            // 换了源视频：旧的外部音频不再沿用；先恢复文本框颜色，再异步检测新文件有没有音频轨。
+            txtAudio.Text = "";
+            txtAudio.BackColor = SystemColors.Window;
+            int seq = ++probeSeq;
+            probing = true;
+            probedPath = null;
+            probedHasAudio = true;
+            SetStatus("正在检测源视频是否有音频轨…");
+            Thread t = new Thread(delegate()
+            {
+                bool has = false;
+                string err = null;
+                try
+                {
+                    string ff = Program.EnsureFfmpeg();
+                    has = ConvertJob.HasAudioStream(ff, p);
+                }
+                catch (Exception ex) { err = ex.Message; }
+                try
+                {
+                    BeginInvoke((Action)delegate
+                    {
+                        if (IsDisposed || seq != probeSeq) return;
+                        probing = false;
+                        probedPath = p;
+                        if (err != null)
+                        {
+                            // 预检测失败就不预先拦截，交给真正开始转换时的 Probe 报具体错误
+                            probedHasAudio = true;
+                            SetStatus("就绪（未能预先检测音频轨：" + err + "）");
+                            return;
+                        }
+                        probedHasAudio = has;
+                        if (has)
+                        {
+                            SetStatus("就绪（源视频自带音频轨；不需要另选音频文件）");
+                        }
+                        else
+                        {
+                            txtAudio.BackColor = Color.FromArgb(255, 244, 190);
+                            SetStatus("⚠ 该视频没有音频轨，请点「选 m4a…」添加 .m4a 音频文件（或拖进来）");
+                            DialogResult r = MessageBox.Show(this,
+                                "这个视频没有音频轨。\r\n\r\n请选择一个 .m4a 音频文件作为它的声音轨。\r\n\r\n现在就去选择吗？",
+                                "源视频没有音频轨", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
+                            if (r == DialogResult.Yes) BrowseAudio();
+                        }
+                    });
+                }
+                catch { }
+            });
+            t.IsBackground = true;
+            t.Start();
+        }
+
+        private void BrowseAudio()
+        {
+            using (OpenFileDialog dlg = new OpenFileDialog())
+            {
+                dlg.Title = "选择要添加的音频文件（.m4a）";
+                dlg.Filter = "M4A 音频文件 (*.m4a)|*.m4a|所有文件 (*.*)|*.*";
+                try
+                {
+                    string cur = txtAudio.Text.Trim().Trim('"');
+                    if (cur.Length == 0) cur = txtInput.Text.Trim().Trim('"');
+                    string d = Path.GetDirectoryName(cur);
+                    if (!string.IsNullOrEmpty(d) && Directory.Exists(d)) dlg.InitialDirectory = d;
+                }
+                catch { }
+                if (dlg.ShowDialog(this) == DialogResult.OK) SetAudio(dlg.FileName);
+            }
+        }
+
+        private void SetAudio(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return;
+            path = path.Trim().Trim('"');
+            if (!File.Exists(path))
+            {
+                MessageBox.Show(this, "找不到音频文件：\r\n" + path, "AMV 转码器", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            if (Path.GetExtension(path).ToLowerInvariant() != ".m4a")
+            {
+                MessageBox.Show(this, "外部音频只支持 .m4a 文件。\r\n当前文件扩展名：" + Path.GetExtension(path), "AMV 转码器", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            try
+            {
+                string ff = Program.EnsureFfmpeg();
+                if (!ConvertJob.HasAudioStream(ff, path))
+                {
+                    MessageBox.Show(this, "这个文件里没有可用的音频流：\r\n" + path, "AMV 转码器", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return;
+                }
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, "无法检测音频文件：\r\n" + ex.Message, "AMV 转码器", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return;
+            }
+            txtAudio.Text = path;
+            txtAudio.BackColor = Color.FromArgb(226, 244, 226);
+            string note = (probedPath == txtInput.Text.Trim().Trim('"') && !probedHasAudio)
+                ? "已添加外部音频（源视频无音轨）："
+                : "已指定外部音频（将替代源视频自带音轨）：";
+            SetStatus("就绪（" + note + Path.GetFileName(path) + "）");
         }
 
         private void AppendLog(string line)
@@ -704,6 +905,8 @@ namespace AmvConverter
             bool en = !running;
             txtInput.Enabled = en;
             btnIn.Enabled = en;
+            txtAudio.Enabled = en;
+            btnAudio.Enabled = en;
             txtOutput.Enabled = en;
             btnOut.Enabled = en;
             chkRemember.Enabled = en;
@@ -763,6 +966,24 @@ namespace AmvConverter
                 MessageBox.Show(this, "只支持 MP4 / AVI / MKV 源文件。\n当前文件扩展名：" + ext, "AMV 转码器", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
+            if (probing)
+            {
+                MessageBox.Show(this, "正在检测源视频是否有音频轨，请稍等一秒再点「开始转换」。", "AMV 转码器", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            string audio = txtAudio.Text.Trim().Trim('"');
+            if (audio.Length == 0 && probedPath == input && !probedHasAudio)
+            {
+                DialogResult ar = MessageBox.Show(this, "这个视频没有音频轨，需要先添加一个 .m4a 音频文件才能转成 AMV。\r\n\r\n现在选择音频文件吗？", "缺少音频轨", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
+                if (ar == DialogResult.Yes) BrowseAudio();
+                audio = txtAudio.Text.Trim().Trim('"');
+                if (audio.Length == 0) return;
+            }
+            if (audio.Length > 0)
+            {
+                if (!File.Exists(audio)) { MessageBox.Show(this, "找不到音频文件：\r\n" + audio, "AMV 转码器", MessageBoxButtons.OK, MessageBoxIcon.Warning); return; }
+                if (Path.GetExtension(audio).ToLowerInvariant() != ".m4a") { MessageBox.Show(this, "外部音频只支持 .m4a 文件。", "AMV 转码器", MessageBoxButtons.OK, MessageBoxIcon.Warning); return; }
+            }
             string outDir = txtOutput.Text.Trim().Trim('"');
             if (outDir.Length == 0)
             {
@@ -807,6 +1028,7 @@ namespace AmvConverter
             job.SegmentSeconds = (int)numSeg.Value;
             job.Preset = preset;
             job.KeepIntermediate = chkKeep.Checked;
+            job.AudioPath = audio.Length > 0 ? audio : null;
             job.OnLog += delegate(string line) { if (!IsDisposed) try { BeginInvoke((Action)delegate { AppendLog(line); }); } catch { } };
             job.OnProgress += delegate(int p) { if (!IsDisposed) try { BeginInvoke((Action)delegate { if (p >= 0 && p <= 100) prg.Value = p; SetStatus(string.Format("正在转换… {0}%", p)); }); } catch { } };
 
@@ -854,7 +1076,21 @@ namespace AmvConverter
             {
                 SetStatus("失败 ✖");
                 AppendLog("✖ 失败：" + err);
-                MessageBox.Show(this, "转换失败：\n\n" + err, "AMV 转码器", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                if (err != null && err.IndexOf("源视频没有音频轨") >= 0)
+                {
+                    AppendLog("提示：请点「选 m4a…」添加音频文件后重新开始转换。");
+                    DialogResult r = MessageBox.Show(this, "这个视频没有音频轨。\r\n\r\n要现在选择一个 .m4a 音频文件，然后重新开始转换吗？", "缺少音频轨", MessageBoxButtons.YesNo, MessageBoxIcon.Warning);
+                    if (r == DialogResult.Yes)
+                    {
+                        BrowseAudio();
+                        if (txtAudio.Text.Trim().Length > 0) StartConvert();
+                        return;
+                    }
+                }
+                else
+                {
+                    MessageBox.Show(this, "转换失败：\n\n" + err, "AMV 转码器", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                }
             }
         }
 
